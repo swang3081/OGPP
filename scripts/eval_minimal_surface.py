@@ -470,8 +470,8 @@ def main():
         visualize_comparison(x_final_np, ground_truth, anchors_vis, compare_path)
 
         # Compute a simple MSE metric
-        mse = np.mean((x_final_np - ground_truth) ** 2)
-        print(f"[Metric] MSE (generated vs ground truth): {mse:.6f}")
+        # mse = np.mean((x_final_np - ground_truth) ** 2)
+        # print(f"[Metric] MSE (generated vs ground truth): {mse:.6f}")
 
     print("[Done] Evaluation complete!")
 

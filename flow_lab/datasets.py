@@ -4148,3 +4148,376 @@ class XYZEqOTFMDataset:
             x1_aligned[i] = x1_np[j][point_perm]
 
         return x0_np, x1_aligned
+
+
+# ======================= Minimal Surface Dataset =======================
+
+class MinimalSurfaceDataset:
+    """
+    Dataset for minimal surface with anchor conditions.
+
+    Data format:
+        - anchors: (N, 3, 2) - 3 anchor points in 2D per sample
+        - edge_points: (N, 256, 2) - 256 edge points in 2D per sample
+
+    Normalization: [0, 255] -> [-1, 1]
+    """
+
+    def __init__(self, data_path: str):
+        data = np.load(data_path)
+        # Normalize from [0, 255] to [-1, 1]
+        self.anchors = (data['anchors'].astype(np.float32) / 127.5) - 1.0      # (N, 3, 2)
+        self.edge_points = (data['edge_points'].astype(np.float32) / 127.5) - 1.0  # (N, 256, 2)
+        self.num_meshes = self.anchors.shape[0]  # 50000
+        self.num_points = self.edge_points.shape[1]  # 256
+
+        print(f"[MinimalSurfaceDataset] Loaded {self.num_meshes} samples")
+        print(f"  - anchors: {self.anchors.shape}, range [{self.anchors.min():.3f}, {self.anchors.max():.3f}]")
+        print(f"  - edge_points: {self.edge_points.shape}, range [{self.edge_points.min():.3f}, {self.edge_points.max():.3f}]")
+
+    def compute_batch(self, idx_batch, epoch: int = 0, step: int = 0):
+        """
+        Compute a batch of (x0, x1, anchors) for training.
+
+        Args:
+            idx_batch: list/array of sample indices
+            epoch: current epoch (for deterministic seeding)
+            step: current step (for deterministic seeding)
+
+        Returns:
+            x0: uniform noise (B, 256, 2)
+            x1: edge_points target (B, 256, 2)
+            anchors: condition flattened (B, 6)
+        """
+        idx = np.array(idx_batch)
+        B = len(idx)
+        N = self.num_points  # 256
+        D = 2  # 2D
+
+        x1 = self.edge_points[idx]  # (B, 256, 2)
+        anchors = self.anchors[idx].reshape(B, -1)  # (B, 3, 2) -> (B, 6)
+
+        # Generate x0 as uniform random in [-1, 1] with deterministic seed
+        seed = 0xABCDEF + int(epoch) * 100000 + int(step)
+        rng = np.random.default_rng(seed=seed)
+        x0 = rng.uniform(-1, 1, size=(B, N, D)).astype(np.float32)
+
+        return x0, x1, anchors
+
+
+class MinimalSurfaceVariableDataset:
+    """
+    Dataset for minimal surface with VARIABLE anchor conditions (3-8 anchors).
+
+    Data format:
+        - anchors: (N, max_anchors, 2) - padded with NaN for missing anchors
+        - edge_points: (N, 256, 2) - 256 edge points in 2D per sample
+        - n_anchors: (N,) - number of valid anchors per sample
+
+    Normalization: [0, 255] -> [-1, 1]
+    """
+
+    def __init__(self, data_path: str, max_anchors: int = 8):
+        data = np.load(data_path)
+
+        self.max_anchors = max_anchors
+
+        # Load anchors (already padded with NaN)
+        anchors_raw = data['anchors'].astype(np.float32)  # (N, max_anchors, 2)
+
+        # Load edge_points
+        edge_points_raw = data['edge_points'].astype(np.float32)  # (N, 256, 2)
+
+        # Load n_anchors if available, else infer from NaN
+        if 'n_anchors' in data:
+            self.n_anchors = data['n_anchors'].astype(np.int32)  # (N,)
+        else:
+            # Infer from NaN: count non-NaN anchors per sample
+            valid_mask = ~np.isnan(anchors_raw[:, :, 0])  # (N, max_anchors)
+            self.n_anchors = valid_mask.sum(axis=1).astype(np.int32)  # (N,)
+
+        # Normalize from [0, 255] to [-1, 1] (only non-NaN values)
+        # Keep NaN as NaN for masking
+        self.anchors = np.where(
+            np.isnan(anchors_raw),
+            np.nan,
+            (anchors_raw / 127.5) - 1.0
+        )  # (N, max_anchors, 2)
+
+        self.edge_points = (edge_points_raw / 127.5) - 1.0  # (N, 256, 2)
+
+        self.num_meshes = self.anchors.shape[0]
+        self.num_points = self.edge_points.shape[1]
+
+        print(f"[MinimalSurfaceVariableDataset] Loaded {self.num_meshes} samples")
+        print(f"  - anchors: {self.anchors.shape}, max_anchors={max_anchors}")
+        print(f"  - n_anchors range: [{self.n_anchors.min()}, {self.n_anchors.max()}]")
+        print(f"  - edge_points: {self.edge_points.shape}")
+
+    def compute_batch(self, idx_batch, epoch: int = 0, step: int = 0):
+        """
+        Compute a batch of (x0, x1, anchors, anchor_mask) for training.
+
+        Args:
+            idx_batch: list/array of sample indices
+            epoch: current epoch (for deterministic seeding)
+            step: current step (for deterministic seeding)
+
+        Returns:
+            x0: uniform noise (B, 256, 2)
+            x1: edge_points target (B, 256, 2)
+            anchors: (B, max_anchors, 2) - NaN padded
+            anchor_mask: (B, max_anchors) - True for valid anchors
+        """
+        idx = np.array(idx_batch)
+        B = len(idx)
+        N = self.num_points  # 256
+        D = 2  # 2D
+
+        x1 = self.edge_points[idx]  # (B, 256, 2)
+        anchors = self.anchors[idx]  # (B, max_anchors, 2)
+
+        # Create anchor mask from NaN
+        anchor_mask = ~np.isnan(anchors[:, :, 0])  # (B, max_anchors)
+
+        # Generate x0 as uniform random in [-1, 1] with deterministic seed
+        seed = 0xABCDEF + int(epoch) * 100000 + int(step)
+        rng = np.random.default_rng(seed=seed)
+        x0 = rng.uniform(-1, 1, size=(B, N, D)).astype(np.float32)
+
+        return x0, x1, anchors, anchor_mask
+
+
+class MinimalSurfaceMiniBatchOTDataset:
+    """
+    Minimal surface dataset with minibatch OT sample-level matching.
+
+    Returns (x0, x1_matched, anchors_matched) where x1 and anchors
+    are permuted based on batch-level OT matching.
+
+    OT matching logic:
+    - Generate B noise point sets x0 (each with N points, uniform in [-1,1]^2)
+    - Load B data point sets x1 and corresponding anchors
+    - Compute B×B cost matrix (using flatten L2 distance)
+    - Use greedy/hungarian OT to find optimal pairing
+    - Return (x0, x1[perm], anchors[perm])
+    """
+
+    def __init__(
+        self,
+        data_path: str,
+        ot_solver: str = "hungarian",
+        use_multi: bool = True,
+        num_workers: int = 8,
+    ):
+        """
+        Args:
+            data_path: NPZ file path containing anchors and edge_points
+            ot_solver: OT solver ("greedy" or "hungarian")
+            use_multi: Use multiprocessing for cost matrix
+            num_workers: Number of workers
+        """
+        self.ot_solver = ot_solver
+        self.use_multi = use_multi
+        self.num_workers = num_workers
+
+        # Load and normalize data
+        data = np.load(data_path)
+        self.anchors = (data['anchors'].astype(np.float32) / 127.5) - 1.0      # (N, 3, 2)
+        self.edge_points = (data['edge_points'].astype(np.float32) / 127.5) - 1.0  # (N, 256, 2)
+        self.num_meshes = self.anchors.shape[0]
+        self.num_points = self.edge_points.shape[1]
+
+        print(f"[MinimalSurfaceMiniBatchOTDataset] Loaded {self.num_meshes} samples, "
+              f"ot_solver={ot_solver}")
+
+    def compute_batch(self, idx_batch, epoch: int = 0, step: int = 0):
+        """
+        Compute batch with OT matching.
+
+        Returns:
+            x0: uniform noise (B, N, 2)
+            x1: matched edge_points (B, N, 2)
+            anchors: matched anchors flattened (B, 6)
+        """
+        from .utils import solve_ot_assignment
+
+        idx = np.array(idx_batch)
+        B = len(idx)
+        N = self.num_points
+        D = 2
+
+        # Deterministic seed
+        seed = 0xABCDEF + int(epoch) * 100000 + int(step)
+        rng = np.random.default_rng(seed=seed)
+
+        # x0: uniform in [-1, 1]^2
+        x0 = rng.uniform(-1, 1, size=(B, N, D)).astype(np.float32)
+
+        # x1 and anchors from dataset
+        x1 = self.edge_points[idx].astype(np.float32)  # (B, N, 2)
+        anchors_2d = self.anchors[idx].astype(np.float32)  # (B, 3, 2)
+
+        # Flatten for cost matrix: (B, N, 2) -> (B, N*2)
+        x0_flat = x0.reshape(B, -1)
+        x1_flat = x1.reshape(B, -1)
+
+        # Compute B×B cost matrix
+        C = np.zeros((B, B), dtype=np.float32)
+
+        if self.use_multi and self.num_workers > 1 and B > 1:
+            from joblib import Parallel, delayed
+            results = Parallel(n_jobs=self.num_workers, backend="loky")(
+                delayed(_compute_cost_row)(i, x0_flat, x1_flat, B)
+                for i in range(B)
+            )
+            for i, row in results:
+                C[i] = row
+        else:
+            for i in range(B):
+                diff = x0_flat[i] - x1_flat  # (B, N*2)
+                C[i] = np.sum(diff ** 2, axis=1)
+
+        # OT matching
+        perm = solve_ot_assignment(C, mode=self.ot_solver)
+
+        # Apply permutation
+        x1_matched = x1[perm]
+        anchors_matched = anchors_2d[perm].reshape(B, -1)  # (B, 6)
+
+        return x0, x1_matched, anchors_matched
+
+
+class MinimalSurfaceEqOTFMDataset:
+    """
+    Minimal surface dataset with Equivariant OT flow matching (two-level OT).
+
+    Two-level OT matching:
+    1. Point-level: for each pair (x0[i], x1[j]), find permutation to align points
+    2. Batch-level: match samples across batch using aligned costs
+
+    Returns (x0, aligned_x1, anchors_matched)
+    """
+
+    def __init__(
+        self,
+        data_path: str,
+        point_ot_solver: str = "greedy",
+        batch_ot_solver: str = "hungarian",
+        use_multi: bool = True,
+        num_workers: int = 8,
+    ):
+        """
+        Args:
+            data_path: NPZ file path
+            point_ot_solver: Point-level OT solver ("greedy" or "hungarian")
+            batch_ot_solver: Batch-level OT solver ("greedy" or "hungarian")
+            use_multi: Use multiprocessing
+            num_workers: Number of workers
+        """
+        self.point_ot_solver = point_ot_solver
+        self.batch_ot_solver = batch_ot_solver
+        self.use_multi = use_multi
+        self.num_workers = num_workers
+
+        # Load and normalize data
+        data = np.load(data_path)
+        self.anchors = (data['anchors'].astype(np.float32) / 127.5) - 1.0
+        self.edge_points = (data['edge_points'].astype(np.float32) / 127.5) - 1.0
+        self.num_meshes = self.anchors.shape[0]
+        self.num_points = self.edge_points.shape[1]
+
+        print(f"[MinimalSurfaceEqOTFMDataset] Loaded {self.num_meshes} samples, "
+              f"point_ot={point_ot_solver}, batch_ot={batch_ot_solver}")
+
+    def compute_batch(self, idx_batch, epoch: int = 0, step: int = 0):
+        """
+        Compute batch with two-level OT matching.
+
+        Returns:
+            x0: uniform noise (B, N, 2)
+            x1: aligned edge_points (B, N, 2)
+            anchors: matched anchors flattened (B, 6)
+        """
+        from .utils import solve_ot_assignment
+
+        idx = np.array(idx_batch)
+        B = len(idx)
+        N = self.num_points
+        D = 2
+
+        # Deterministic seed
+        seed = 0xABCDEF + int(epoch) * 100000 + int(step)
+        rng = np.random.default_rng(seed=seed)
+
+        # x0: uniform in [-1, 1]^2
+        x0 = rng.uniform(-1, 1, size=(B, N, D)).astype(np.float32)
+
+        # x1 and anchors from dataset
+        x1 = self.edge_points[idx].astype(np.float32)
+        anchors_2d = self.anchors[idx].astype(np.float32)
+
+        # ============== Two-level OT matching ==============
+        # Step 1: Point-level OT for each (i, j) pair
+        M = np.zeros((B, B), dtype=np.float32)
+        perms = {}  # (i, j) -> point permutation array
+
+        if self.use_multi and self.num_workers > 1 and B > 1:
+            from joblib import Parallel, delayed
+            results = Parallel(n_jobs=self.num_workers, backend="loky")(
+                delayed(_compute_point_ot_pair_slim)(i, j, x0[i], x1[j], self.point_ot_solver)
+                for i in range(B) for j in range(B)
+            )
+            for i, j, cost, perm in results:
+                M[i, j] = cost
+                perms[(i, j)] = perm
+        else:
+            for i in range(B):
+                for j in range(B):
+                    cost, perm = _compute_point_ot_single(x0[i], x1[j], self.point_ot_solver)
+                    M[i, j] = cost
+                    perms[(i, j)] = perm
+
+        # Step 2: Batch-level OT
+        sigma = solve_ot_assignment(M, mode=self.batch_ot_solver)
+
+        # Step 3: Apply permutations
+        x1_aligned = np.zeros_like(x0)
+        for i in range(B):
+            j = sigma[i]
+            point_perm = perms[(i, j)]
+            x1_aligned[i] = x1[j][point_perm]
+
+        # Anchors follow batch permutation (no point-level permutation for anchors)
+        anchors_matched = anchors_2d[sigma].reshape(B, -1)
+
+        return x0, x1_aligned, anchors_matched
+
+
+def _compute_point_ot_single(x0_i: np.ndarray, x1_j: np.ndarray, solver: str):
+    """
+    Compute point-level OT for a single pair.
+
+    Args:
+        x0_i: (N, D) source points
+        x1_j: (N, D) target points
+        solver: "greedy" or "hungarian"
+
+    Returns:
+        cost: aligned cost
+        perm: permutation array
+    """
+    from .utils import solve_ot_assignment
+
+    N = x0_i.shape[0]
+
+    # Cost matrix: C[p, q] = ||x0_i[p] - x1_j[q]||^2
+    diff = x0_i[:, None, :] - x1_j[None, :, :]  # (N, N, D)
+    C = np.sum(diff ** 2, axis=2)  # (N, N)
+
+    perm = solve_ot_assignment(C, mode=solver)
+
+    # Aligned cost
+    cost = np.sum((x0_i - x1_j[perm]) ** 2)
+
+    return cost, perm

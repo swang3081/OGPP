@@ -19,6 +19,7 @@ env/
 *.pkl
 *.ckpt
 inception-*.pt
+ckpt/
 
 # Data blobs (keep download/preprocess scripts, not the data)
 *.npz

@@ -1239,3 +1239,878 @@ class MeshUncondTrainer(Trainer):
             self.writer.flush()
             self.writer.close()
         return self.model
+
+
+# ======================= Minimal Surface Conditional Trainer =======================
+
+import queue
+import threading
+import torch.nn.functional as F
+
+
+class MinimalSurfaceAsyncLoader:
+    """
+    Async loader for MinimalSurfaceDataset.
+    Returns (x0, x1, anchors) tuples where anchors are the condition.
+    """
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int,
+        device: torch.device,
+        prefetch_batches: int = 2,
+    ):
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.device = device
+        self.prefetch_batches = max(1, int(prefetch_batches))
+
+        self._local_perm: Optional[np.ndarray] = None
+        self._epoch: int = 0
+        self._num_steps: int = 0
+
+        self._queue: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
+        self._worker: Optional[threading.Thread] = None
+        self._stop_flag = threading.Event()
+        self._started = False
+        self._next_step_to_consume = 0
+        self._end_of_epoch = False
+        self._exception_in_worker: Optional[BaseException] = None
+
+    def start_epoch(self, local_perm: torch.Tensor, epoch: int):
+        if self._started:
+            raise RuntimeError("AsyncLoader already started; call finish_epoch() first.")
+
+        np_perm = local_perm.detach().cpu().numpy().astype(np.int64)
+        local_len = len(np_perm)
+        if local_len == 0:
+            self._num_steps = 0
+            self._end_of_epoch = True
+            return
+
+        self._local_perm = np_perm
+        self._epoch = int(epoch)
+        self._num_steps = int(np.ceil(local_len / self.batch_size))
+        self._next_step_to_consume = 0
+        self._end_of_epoch = False
+        self._exception_in_worker = None
+        self._stop_flag.clear()
+
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name=f"MinimalSurfaceAsyncLoader-epoch{epoch}",
+            daemon=True,
+        )
+        self._worker.start()
+        self._started = True
+
+    def finish_epoch(self):
+        self._stop_flag.set()
+        if self._worker is not None:
+            self._worker.join()
+        self._worker = None
+        self._started = False
+        self._local_perm = None
+        self._num_steps = 0
+        self._next_step_to_consume = 0
+        self._end_of_epoch = True
+        self._exception_in_worker = None
+
+    @property
+    def num_steps(self) -> int:
+        return self._num_steps
+
+    def next_batch(self):
+        """Returns (x0, x1, anchors) tensors on device."""
+        if self._exception_in_worker is not None:
+            exc = self._exception_in_worker
+            self._exception_in_worker = None
+            raise exc
+
+        if self._end_of_epoch or self._next_step_to_consume >= self._num_steps:
+            raise StopIteration
+
+        item = self._queue.get()
+        if item is None:
+            self._end_of_epoch = True
+            raise StopIteration
+
+        step_idx, x0_np, x1_np, anchors_np = item
+        if step_idx != self._next_step_to_consume:
+            raise RuntimeError(
+                f"AsyncLoader got step_idx={step_idx} but expected {self._next_step_to_consume}"
+            )
+
+        self._next_step_to_consume += 1
+
+        x0 = torch.from_numpy(x0_np).to(device=self.device, non_blocking=True)
+        x1 = torch.from_numpy(x1_np).to(device=self.device, non_blocking=True)
+        anchors = torch.from_numpy(anchors_np).to(device=self.device, non_blocking=True)
+        return x0, x1, anchors
+
+    def _worker_loop(self):
+        try:
+            assert self._local_perm is not None
+            local_perm = self._local_perm
+            epoch = self._epoch
+            local_len = len(local_perm)
+
+            for step in range(self._num_steps):
+                if self._stop_flag.is_set():
+                    break
+
+                start = step * self.batch_size
+                end = min(start + self.batch_size, local_len)
+                idx_batch = local_perm[start:end].tolist()
+
+                x0_np, x1_np, anchors_np = self.dataset.compute_batch(
+                    idx_batch=idx_batch, epoch=epoch, step=step
+                )
+
+                self._queue.put((step, x0_np, x1_np, anchors_np))
+
+            self._queue.put(None)
+
+        except BaseException as e:
+            self._exception_in_worker = e
+            self._queue.put(None)
+
+
+class MinimalSurfaceCondTrainer(Trainer):
+    """
+    Trainer for conditional minimal surface generation.
+    Uses anchors as condition with CFG training.
+    """
+
+    def __init__(
+        self,
+        path,
+        mesh_dataset,
+        model,
+        p_drop: float = 0.15,
+        prefetch_batches: int = 2,
+        overwrite_lr: bool = False,
+        **kwargs,
+    ):
+        start_epoch = kwargs.pop("start_epoch", 0)
+        super().__init__(model, start_epoch=start_epoch, overwrite_lr=overwrite_lr)
+
+        self.path = path
+        self.mesh_dataset = mesh_dataset
+        self.p_drop = float(p_drop)
+        self.prefetch_batches = prefetch_batches
+
+        self.writer = None
+        self._async_loader: Optional[MinimalSurfaceAsyncLoader] = None
+
+    @torch.no_grad()
+    def _rand_t(self, b: int, device: torch.device):
+        return torch.rand(b, 1, 1, device=device)
+
+    def get_train_loss(
+        self,
+        x0: torch.Tensor,   # (B, 256, 2)
+        x1: torch.Tensor,   # (B, 256, 2)
+        anchors: torch.Tensor,  # (B, 6)
+        current_epoch: int,
+    ) -> torch.Tensor:
+        """
+        Compute conditional flow matching loss.
+
+        Args:
+            x0: noise points (B, 256, 2)
+            x1: target edge points (B, 256, 2)
+            anchors: flattened anchor condition (B, 6)
+            current_epoch: current training epoch
+        """
+        B = x0.shape[0]
+        device = x0.device
+
+        t = self._rand_t(B, device)  # (B, 1, 1)
+
+        # Linear interpolation
+        x_t = (1.0 - t) * x0 + t * x1  # (B, 256, 2)
+        v_star = x1 - x0  # target velocity (B, 256, 2)
+
+        # CFG: randomly drop condition with probability p_drop
+        cond_drop = (torch.rand((), device=device) < self.p_drop).item()
+
+        # Forward pass with conditional model
+        # CondPointTransformerSDPA expects img_cond as (B, Cimg) or (B, Lc, Cimg)
+        v_pred = self.model(x_t, t, img_cond=anchors, cond_drop=cond_drop)
+
+        return F.mse_loss(v_pred, v_star)
+
+    def train(self, num_epochs: int, device: torch.device, **kwargs) -> torch.Tensor:
+        ckpt_dir = kwargs.get("ckpt_dir", "./checkpoints")
+        arch_name = "CondPointTransformerSDPA"
+
+        args = kwargs.get("args", None)
+        lr = getattr(args, "lr", 1e-4)
+        use_tb = getattr(args, "use_tb", True)
+        exp_name = getattr(args, "exp_name", os.path.join("runs", time.strftime("%Y%m%d-%H%M%S")))
+        log_every = getattr(args, "log_every", 10)
+        embed_dim = getattr(args, "embed_dim", 256)
+        depth = getattr(args, "depth", 6)
+        num_heads = getattr(args, "num_heads", 4)
+        mlp_ratio = getattr(args, "mlp_ratio", 4.0)
+
+        log_path = getattr(args, "log_path", "log")
+        batch_size = getattr(args, "batch_size", 64)
+        only_load_model_weight = getattr(args, "only_load_model_weight", False)
+        use_warmup = getattr(args, "use_warmup", False)
+        use_cos_decay = getattr(args, "use_cos_decay", False)
+        min_lr = float(getattr(args, "min_lr", 1e-6))
+        warmup_epochs = int(getattr(args, "warmup_epochs", 1000))
+        use_schedule = bool(use_warmup and use_cos_decay)
+        load_schedule = bool(getattr(args, "load_schedule", True))
+
+        is_dist = dist.is_available() and dist.is_initialized()
+        rank = dist.get_rank() if is_dist else 0
+        world_size = dist.get_world_size() if is_dist else 1
+
+        if rank == 0:
+            os.makedirs(ckpt_dir, exist_ok=True)
+        if is_dist:
+            dist.barrier()
+
+        if rank == 0:
+            print(f"[MinimalSurfaceCondTrainer] Batch Size: {batch_size}, LR: {lr}, p_drop: {self.p_drop}")
+
+        log_dir = os.path.join(
+            log_path,
+            exp_name,
+            "ts_train_log_dir",
+            f"runs_{time.strftime('%Y%m%d-%H%M%S')}",
+        )
+        if use_tb and rank == 0:
+            os.makedirs(log_dir, exist_ok=True)
+            self.writer = SimpleTorchWriter(log_dir=log_dir, histogram_mode="png")
+            self.writer.add_text(
+                "hparams",
+                f"exp_name={exp_name}, lr={lr}, batch_size={batch_size}, p_drop={self.p_drop}, "
+                f"embed_dim={embed_dim}, depth={depth}, num_heads={num_heads}, mlp_ratio={mlp_ratio}",
+            )
+        else:
+            self.writer = None
+
+        self.total_epochs = num_epochs
+        size_b = model_size_b(self.model.module if hasattr(self.model, "module") else self.model)
+        if rank == 0:
+            print(f"Training model with size: {size_b / MiB:.3f} MiB")
+
+        self.model.to(device)
+        if use_schedule:
+            base_lr = max(lr - min_lr, 1e-12)
+            opt = self.get_optimizer(base_lr)
+        else:
+            opt = self.get_optimizer(lr)
+
+        self.opt = opt
+        self.model.train()
+
+        dataset_len = self.mesh_dataset.num_meshes
+
+        local_len_est = math.ceil(dataset_len / world_size)
+        steps_per_epoch_est = math.ceil(local_len_est / batch_size)
+        total_steps = max(1, num_epochs * steps_per_epoch_est)
+        warmup_steps = max(1, min(warmup_epochs, num_epochs) * steps_per_epoch_est)
+
+        scheduler = None
+        if use_schedule:
+            _EPS = 1e-8
+
+            def lr_factor(global_step: int) -> float:
+                T = max(1, int(total_steps))
+                W = min(max(1, int(warmup_steps)), T - 1)
+                s = float(global_step)
+                if s < W:
+                    return (s + _EPS) / float(W)
+                progress = (s - W) / float(max(1, T - W))
+                progress = min(1.0, max(0.0, progress))
+                return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+            scheduler = LambdaLR(opt, lr_lambda=lr_factor)
+            self.scheduler = scheduler
+
+        if rank == 0:
+            if use_schedule:
+                print(
+                    f"[LR Scheduler] epochs={num_epochs}, warmup_epochs={warmup_epochs}, "
+                    f"steps/epoch≈{steps_per_epoch_est}, total_steps≈{total_steps}, "
+                    f"mode=warmup+cosine, base_lr={lr}, min_lr={min_lr}"
+                )
+            else:
+                print("[LR Scheduler] disabled (fixed LR mode)")
+
+        resume_path = getattr(args, "resume_path", None)
+        if resume_path:
+            if rank == 0:
+                print(f"[resume] loading from {resume_path}")
+            ep, gs = load_checkpoint(
+                model=self.model,
+                ckpt_path=resume_path,
+                map_location="cpu",
+                strict=True,
+                optimizer=opt,
+                scheduler=scheduler if (use_schedule and load_schedule) else None,
+                add_min_lr_back=True,
+                only_load_model_weight=only_load_model_weight,
+                min_lr=min_lr,
+            )
+            self.start_epoch = ep
+            self.global_step = gs
+            if self.overwrite_lr:
+                for pg in self.opt.param_groups:
+                    pg["lr"] = lr
+            if is_dist:
+                dist.barrier()
+
+        epoch_iter = range(self.start_epoch, num_epochs)
+        pbar = tqdm(epoch_iter, desc="Training") if rank == 0 else epoch_iter
+
+        if self._async_loader is None:
+            self._async_loader = MinimalSurfaceAsyncLoader(
+                dataset=self.mesh_dataset,
+                batch_size=batch_size,
+                device=device,
+                prefetch_batches=self.prefetch_batches,
+            )
+
+        for epoch in (pbar if rank == 0 else epoch_iter):
+            self.start_epoch = epoch
+
+            g = torch.Generator(device="cpu").manual_seed(0xC0FFEE + epoch)
+            global_perm = torch.randperm(dataset_len, generator=g)
+            local_perm = global_perm[rank::world_size]
+
+            self._async_loader.start_epoch(local_perm=local_perm, epoch=epoch)
+            steps_per_epoch = self._async_loader.num_steps
+
+            running_loss = 0.0
+            for step in range(steps_per_epoch):
+                opt.zero_grad(set_to_none=True)
+
+                try:
+                    x0, x1, anchors = self._async_loader.next_batch()
+                except StopIteration:
+                    break
+
+                with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+                    loss = self.get_train_loss(
+                        x0=x0,
+                        x1=x1,
+                        anchors=anchors,
+                        current_epoch=epoch,
+                    )
+
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                opt.step()
+
+                if scheduler is not None:
+                    scheduler.step()
+                    if min_lr > 0:
+                        for pg in opt.param_groups:
+                            pg["lr"] = pg["lr"] + min_lr
+
+                if rank == 0 and self.writer and (self.global_step % log_every == 0):
+                    self.writer.add_scalars(
+                        {
+                            "train/loss": float(loss.item()),
+                            "train/lr": float(opt.param_groups[0]["lr"]),
+                        },
+                        step=self.global_step,
+                    )
+
+                running_loss += loss.item()
+                self.global_step += 1
+
+            self._async_loader.finish_epoch()
+
+            avg_loss_local = running_loss / max(steps_per_epoch, 1)
+            if is_dist:
+                loss_tensor = torch.tensor([avg_loss_local * steps_per_epoch, float(steps_per_epoch)], device=device)
+                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+                total_loss_sum, total_steps_sum = loss_tensor[0].item(), loss_tensor[1].item()
+                avg_loss = total_loss_sum / max(total_steps_sum, 1)
+            else:
+                avg_loss = avg_loss_local
+
+            if rank == 0:
+                if isinstance(pbar, tqdm):
+                    try:
+                        pbar.set_description(f"Epoch {epoch:03d}, avg_loss: {avg_loss:.4f}")
+                    except OSError:
+                        pass
+                if self.writer:
+                    self.writer.add_scalar("epoch/avg_loss", avg_loss, epoch)
+
+                if (epoch) % 80 == 0 or epoch == num_epochs - 1:
+                    ckpt_path = save_checkpoint(
+                        model=self.model,
+                        args=args,
+                        save_dir=ckpt_dir,
+                        arch_name=arch_name,
+                        optimizer=opt,
+                        scheduler=scheduler,
+                        epoch=self.start_epoch,
+                        global_step=self.global_step,
+                    )
+                    try:
+                        tqdm.write(f"[Rank 0] Saved checkpoint at: {ckpt_path}")
+                    except OSError:
+                        pass
+
+            if is_dist:
+                dist.barrier()
+
+        self.model.eval()
+        if self.writer:
+            self.writer.flush()
+            self.writer.close()
+        return self.model
+
+
+# ==================== Variable Anchor Support ====================
+
+class MinimalSurfaceVariableAsyncLoader:
+    """
+    Async loader for MinimalSurfaceVariableDataset.
+    Returns (x0, x1, anchors, anchor_mask) tuples.
+    """
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int,
+        device: torch.device,
+        prefetch_batches: int = 2,
+    ):
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.device = device
+        self.prefetch_batches = max(1, int(prefetch_batches))
+
+        self._local_perm: Optional[np.ndarray] = None
+        self._epoch: int = 0
+        self._num_steps: int = 0
+
+        self._queue: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
+        self._worker: Optional[threading.Thread] = None
+        self._stop_flag = threading.Event()
+        self._started = False
+        self._next_step_to_consume = 0
+        self._end_of_epoch = False
+        self._exception_in_worker: Optional[BaseException] = None
+
+    def start_epoch(self, local_perm: torch.Tensor, epoch: int):
+        if self._started:
+            raise RuntimeError("AsyncLoader already started; call finish_epoch() first.")
+
+        np_perm = local_perm.detach().cpu().numpy().astype(np.int64)
+        local_len = len(np_perm)
+        if local_len == 0:
+            self._num_steps = 0
+            self._end_of_epoch = True
+            return
+
+        self._local_perm = np_perm
+        self._epoch = int(epoch)
+        self._num_steps = int(np.ceil(local_len / self.batch_size))
+        self._next_step_to_consume = 0
+        self._end_of_epoch = False
+        self._exception_in_worker = None
+        self._stop_flag.clear()
+
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name=f"MinimalSurfaceVariableAsyncLoader-epoch{epoch}",
+            daemon=True,
+        )
+        self._worker.start()
+        self._started = True
+
+    def finish_epoch(self):
+        self._stop_flag.set()
+        if self._worker is not None:
+            self._worker.join()
+        self._worker = None
+        self._started = False
+        self._local_perm = None
+        self._num_steps = 0
+        self._next_step_to_consume = 0
+        self._end_of_epoch = True
+        self._exception_in_worker = None
+
+    @property
+    def num_steps(self) -> int:
+        return self._num_steps
+
+    def next_batch(self):
+        """Returns (x0, x1, anchors, anchor_mask) tensors on device."""
+        if self._exception_in_worker is not None:
+            exc = self._exception_in_worker
+            self._exception_in_worker = None
+            raise exc
+
+        if self._end_of_epoch or self._next_step_to_consume >= self._num_steps:
+            raise StopIteration
+
+        item = self._queue.get()
+        if item is None:
+            self._end_of_epoch = True
+            raise StopIteration
+
+        step_idx, x0_np, x1_np, anchors_np, anchor_mask_np = item
+        if step_idx != self._next_step_to_consume:
+            raise RuntimeError(
+                f"AsyncLoader got step_idx={step_idx} but expected {self._next_step_to_consume}"
+            )
+
+        self._next_step_to_consume += 1
+
+        x0 = torch.from_numpy(x0_np).to(device=self.device, non_blocking=True)
+        x1 = torch.from_numpy(x1_np).to(device=self.device, non_blocking=True)
+        anchors = torch.from_numpy(anchors_np).to(device=self.device, non_blocking=True)
+        anchor_mask = torch.from_numpy(anchor_mask_np).to(device=self.device, non_blocking=True)
+        return x0, x1, anchors, anchor_mask
+
+    def _worker_loop(self):
+        try:
+            assert self._local_perm is not None
+            local_perm = self._local_perm
+            epoch = self._epoch
+            local_len = len(local_perm)
+
+            for step in range(self._num_steps):
+                if self._stop_flag.is_set():
+                    break
+
+                start = step * self.batch_size
+                end = min(start + self.batch_size, local_len)
+                idx_batch = local_perm[start:end].tolist()
+
+                x0_np, x1_np, anchors_np, anchor_mask_np = self.dataset.compute_batch(
+                    idx_batch=idx_batch, epoch=epoch, step=step
+                )
+
+                self._queue.put((step, x0_np, x1_np, anchors_np, anchor_mask_np))
+
+            self._queue.put(None)
+
+        except BaseException as e:
+            self._exception_in_worker = e
+            self._queue.put(None)
+
+
+class MinimalSurfaceVariableCondTrainer(Trainer):
+    """
+    Trainer for conditional minimal surface generation with VARIABLE anchors (3-8).
+    Uses anchor tokens with masking and CFG training.
+    """
+
+    def __init__(
+        self,
+        path,
+        mesh_dataset,
+        model,
+        p_drop: float = 0.15,
+        prefetch_batches: int = 2,
+        overwrite_lr: bool = False,
+        **kwargs,
+    ):
+        start_epoch = kwargs.pop("start_epoch", 0)
+        super().__init__(model, start_epoch=start_epoch, overwrite_lr=overwrite_lr)
+
+        self.path = path
+        self.mesh_dataset = mesh_dataset
+        self.p_drop = float(p_drop)
+        self.prefetch_batches = prefetch_batches
+
+        self.writer = None
+        self._async_loader: Optional[MinimalSurfaceVariableAsyncLoader] = None
+
+    @torch.no_grad()
+    def _rand_t(self, b: int, device: torch.device):
+        return torch.rand(b, 1, 1, device=device)
+
+    def get_train_loss(
+        self,
+        x0: torch.Tensor,           # (B, 256, 2)
+        x1: torch.Tensor,           # (B, 256, 2)
+        anchors: torch.Tensor,      # (B, max_anchors, 2)
+        anchor_mask: torch.Tensor,  # (B, max_anchors)
+        current_epoch: int,
+    ) -> torch.Tensor:
+        """
+        Compute conditional flow matching loss with variable anchors.
+
+        Args:
+            x0: noise points (B, 256, 2)
+            x1: target edge points (B, 256, 2)
+            anchors: anchor coordinates (B, max_anchors, 2), NaN padded
+            anchor_mask: valid anchor mask (B, max_anchors), True for valid
+            current_epoch: current training epoch
+        """
+        B = x0.shape[0]
+        device = x0.device
+
+        t = self._rand_t(B, device)  # (B, 1, 1)
+
+        # Linear interpolation
+        x_t = (1.0 - t) * x0 + t * x1  # (B, 256, 2)
+        v_star = x1 - x0  # target velocity (B, 256, 2)
+
+        # CFG: randomly drop condition with probability p_drop
+        cond_drop = (torch.rand((), device=device) < self.p_drop).item()
+
+        # Forward pass with variable anchor model
+        v_pred = self.model(x_t, t, anchors=anchors, anchor_mask=anchor_mask, cond_drop=cond_drop)
+
+        return F.mse_loss(v_pred, v_star)
+
+    def train(self, num_epochs: int, device: torch.device, **kwargs) -> torch.Tensor:
+        ckpt_dir = kwargs.get("ckpt_dir", "./checkpoints")
+        arch_name = "CondPointTransformerSDPAVariable"
+
+        args = kwargs.get("args", None)
+        lr = getattr(args, "lr", 1e-4)
+        use_tb = getattr(args, "use_tb", True)
+        exp_name = getattr(args, "exp_name", os.path.join("runs", time.strftime("%Y%m%d-%H%M%S")))
+        log_every = getattr(args, "log_every", 10)
+        embed_dim = getattr(args, "embed_dim", 256)
+        depth = getattr(args, "depth", 6)
+        num_heads = getattr(args, "num_heads", 4)
+        mlp_ratio = getattr(args, "mlp_ratio", 4.0)
+        max_anchors = getattr(args, "max_anchors", 8)
+
+        log_path = getattr(args, "log_path", "log")
+        batch_size = getattr(args, "batch_size", 64)
+        only_load_model_weight = getattr(args, "only_load_model_weight", False)
+        use_warmup = getattr(args, "use_warmup", False)
+        use_cos_decay = getattr(args, "use_cos_decay", False)
+        min_lr = float(getattr(args, "min_lr", 1e-6))
+        warmup_epochs = int(getattr(args, "warmup_epochs", 1000))
+        use_schedule = bool(use_warmup and use_cos_decay)
+        load_schedule = bool(getattr(args, "load_schedule", True))
+
+        is_dist = dist.is_available() and dist.is_initialized()
+        rank = dist.get_rank() if is_dist else 0
+        world_size = dist.get_world_size() if is_dist else 1
+
+        if rank == 0:
+            os.makedirs(ckpt_dir, exist_ok=True)
+        if is_dist:
+            dist.barrier()
+
+        if rank == 0:
+            print(f"[MinimalSurfaceVariableCondTrainer] Batch: {batch_size}, LR: {lr}, p_drop: {self.p_drop}, max_anchors: {max_anchors}")
+
+        log_dir = os.path.join(
+            log_path,
+            exp_name,
+            "ts_train_log_dir",
+            f"runs_{time.strftime('%Y%m%d-%H%M%S')}",
+        )
+        if use_tb and rank == 0:
+            os.makedirs(log_dir, exist_ok=True)
+            self.writer = SimpleTorchWriter(log_dir=log_dir, histogram_mode="png")
+            self.writer.add_text(
+                "hparams",
+                f"exp_name={exp_name}, lr={lr}, batch_size={batch_size}, p_drop={self.p_drop}, "
+                f"embed_dim={embed_dim}, depth={depth}, num_heads={num_heads}, mlp_ratio={mlp_ratio}, max_anchors={max_anchors}",
+            )
+        else:
+            self.writer = None
+
+        self.total_epochs = num_epochs
+        size_b = model_size_b(self.model.module if hasattr(self.model, "module") else self.model)
+        if rank == 0:
+            print(f"Training model with size: {size_b / MiB:.3f} MiB")
+
+        self.model.to(device)
+        if use_schedule:
+            base_lr = max(lr - min_lr, 1e-12)
+            opt = self.get_optimizer(base_lr)
+        else:
+            opt = self.get_optimizer(lr)
+
+        self.opt = opt
+        self.model.train()
+
+        dataset_len = self.mesh_dataset.num_meshes
+
+        local_len_est = math.ceil(dataset_len / world_size)
+        steps_per_epoch_est = math.ceil(local_len_est / batch_size)
+        total_steps = max(1, num_epochs * steps_per_epoch_est)
+        warmup_steps = max(1, min(warmup_epochs, num_epochs) * steps_per_epoch_est)
+
+        scheduler = None
+        if use_schedule:
+            _EPS = 1e-8
+
+            def lr_factor(global_step: int) -> float:
+                T = max(1, int(total_steps))
+                W = min(max(1, int(warmup_steps)), T - 1)
+                s = float(global_step)
+                if s < W:
+                    return (s + _EPS) / float(W)
+                progress = (s - W) / float(max(1, T - W))
+                progress = min(1.0, max(0.0, progress))
+                return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+            scheduler = LambdaLR(opt, lr_lambda=lr_factor)
+            self.scheduler = scheduler
+
+        if rank == 0:
+            if use_schedule:
+                print(
+                    f"[LR Scheduler] epochs={num_epochs}, warmup_epochs={warmup_epochs}, "
+                    f"steps/epoch≈{steps_per_epoch_est}, total_steps≈{total_steps}, "
+                    f"mode=warmup+cosine, base_lr={lr}, min_lr={min_lr}"
+                )
+            else:
+                print("[LR Scheduler] disabled (fixed LR mode)")
+
+        resume_path = getattr(args, "resume_path", None)
+        if resume_path:
+            if rank == 0:
+                print(f"[resume] loading from {resume_path}")
+            ep, gs = load_checkpoint(
+                model=self.model,
+                ckpt_path=resume_path,
+                map_location="cpu",
+                strict=True,
+                optimizer=opt,
+                scheduler=scheduler if (use_schedule and load_schedule) else None,
+                add_min_lr_back=True,
+                only_load_model_weight=only_load_model_weight,
+                min_lr=min_lr,
+            )
+            self.start_epoch = ep
+            self.global_step = gs
+            if self.overwrite_lr:
+                for pg in self.opt.param_groups:
+                    pg["lr"] = lr
+            if is_dist:
+                dist.barrier()
+
+        epoch_iter = range(self.start_epoch, num_epochs)
+        pbar = tqdm(epoch_iter, desc="Training") if rank == 0 else epoch_iter
+
+        if self._async_loader is None:
+            self._async_loader = MinimalSurfaceVariableAsyncLoader(
+                dataset=self.mesh_dataset,
+                batch_size=batch_size,
+                device=device,
+                prefetch_batches=self.prefetch_batches,
+            )
+
+        for epoch in (pbar if rank == 0 else epoch_iter):
+            self.start_epoch = epoch
+
+            g = torch.Generator(device="cpu").manual_seed(0xC0FFEE + epoch)
+            global_perm = torch.randperm(dataset_len, generator=g)
+            local_perm = global_perm[rank::world_size]
+
+            self._async_loader.start_epoch(local_perm=local_perm, epoch=epoch)
+            steps_per_epoch = self._async_loader.num_steps
+
+            running_loss = 0.0
+            for step in range(steps_per_epoch):
+                opt.zero_grad(set_to_none=True)
+
+                try:
+                    x0, x1, anchors, anchor_mask = self._async_loader.next_batch()
+                except StopIteration:
+                    break
+
+                with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+                    loss = self.get_train_loss(
+                        x0=x0,
+                        x1=x1,
+                        anchors=anchors,
+                        anchor_mask=anchor_mask,
+                        current_epoch=epoch,
+                    )
+
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                opt.step()
+
+                if scheduler is not None:
+                    scheduler.step()
+                    if min_lr > 0:
+                        for pg in opt.param_groups:
+                            pg["lr"] = pg["lr"] + min_lr
+
+                if rank == 0 and self.writer and (self.global_step % log_every == 0):
+                    self.writer.add_scalars(
+                        {
+                            "train/loss": float(loss.item()),
+                            "train/lr": float(opt.param_groups[0]["lr"]),
+                        },
+                        step=self.global_step,
+                    )
+
+                running_loss += loss.item()
+                self.global_step += 1
+
+            self._async_loader.finish_epoch()
+
+            avg_loss_local = running_loss / max(steps_per_epoch, 1)
+            if is_dist:
+                loss_tensor = torch.tensor([avg_loss_local * steps_per_epoch, float(steps_per_epoch)], device=device)
+                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+                total_loss_sum, total_steps_sum = loss_tensor[0].item(), loss_tensor[1].item()
+                avg_loss = total_loss_sum / max(total_steps_sum, 1)
+            else:
+                avg_loss = avg_loss_local
+
+            if rank == 0:
+                if isinstance(pbar, tqdm):
+                    try:
+                        pbar.set_description(f"Epoch {epoch:03d}, avg_loss: {avg_loss:.4f}")
+                    except OSError:
+                        pass
+                if self.writer:
+                    self.writer.add_scalar("epoch/avg_loss", avg_loss, epoch)
+
+                if (epoch) % 80 == 0 or epoch == num_epochs - 1:
+                    ckpt_path = save_checkpoint(
+                        model=self.model,
+                        args=args,
+                        save_dir=ckpt_dir,
+                        arch_name=arch_name,
+                        optimizer=opt,
+                        scheduler=scheduler,
+                        epoch=self.start_epoch,
+                        global_step=self.global_step,
+                    )
+                    try:
+                        tqdm.write(f"[Rank 0] Saved checkpoint at: {ckpt_path}")
+                    except OSError:
+                        pass
+
+            if is_dist:
+                dist.barrier()
+
+        self.model.eval()
+        if self.writer:
+            self.writer.flush()
+            self.writer.close()
+        return self.model

@@ -46,6 +46,11 @@ scripts/       train / inference entry points
 The datasets are available here:
 [Google Drive](https://drive.google.com/drive/folders/13kfWJqhXrnrUBi1H5-ZSewGNlHNzrb_H?usp=sharing)
 
+## Pretrained checkpoints
+We release a set of pretrained checkpoints (weights only, ready for inference
+or fine-tuning), available here:
+[Google Drive](https://drive.google.com/drive/folders/1ct_09Df8ZGq8_If2sbp5WLoyPv46sVtz?usp=sharing)
+
 ## Train example
 
 Each script defines its own arguments: run `python scripts/<script>.py -h` to
@@ -59,11 +64,17 @@ python scripts/run_blue_noise.py --data_path <blue_noise_npz_path> --n_points 10
 ## Inference example
 
 Each domain has a matching `eval_*.py` entry point that loads a trained
-checkpoint and samples over a sweep of sampling steps:
+checkpoint and samples at a given number of sampling steps (run it multiple
+times with different `--sample_steps` to sweep over step counts):
 
 ```bash
 python scripts/eval_blue_noise.py --ckpt <path/to/checkpoint.pt>  --n_points 1024 --n_point_set 32 --sample_steps 200
 ```
+
+The architecture flags (`--embed_dim`, `--depth`, `--num_heads`) must match the
+ones used at training time — the eval defaults (`256 / 6 / 4`) correspond to the
+5M model; for the larger checkpoints (e.g. the 26M blue-noise and airplane
+models) pass `--embed_dim 512 --depth 8 --num_heads 8`.
 
 ## Quantitative metrics
 
@@ -75,18 +86,19 @@ run and writes a `metrics.txt`:
 
 ```bash
 # DLA: fractal dimension, lacunarity, angular uniformity, ...
-python scripts/evaluate_dla_folder.py --folder <eval_output>/step_20
+python scripts/evaluate_dla_folder.py --folder outputs/dla_eval/<exp_name>/ply
 
 # Thomson: Coulomb / spring energy, dimensionless E*, tangent force, spacing CV
-python scripts/evaluate_thomson_folder.py --folder <eval_output>/step_20
+python scripts/evaluate_thomson_folder.py --folder outputs/thomson_eval/<exp_name>/ply
 
 # Minimal surface: area fraction, angle smoothness, curvature, uniformity
-python scripts/evaluate_minimal_surface_folder.py --folder <eval_output>/step_20
+python scripts/evaluate_minimal_surface_folder.py --folder outputs/minimal_surface_eval/<exp_name>/npz
 ```
 
-The folder evaluator expects the sample sub-directory layout written by the
-corresponding `eval_*.py` script (`ply/` for DLA / Thomson, `npz/` for minimal
-surface). Run `python scripts/<script>.py -h` for the full flag list.
+The folder evaluator expects the sample sub-directory written by the
+corresponding `eval_*.py` script (`<out_dir>/<exp_name>/ply` for DLA / Thomson,
+`<out_dir>/<exp_name>/npz` for minimal surface). Run
+`python scripts/<script>.py -h` for the full flag list.
 
 The remaining two domains are scored with **external** code rather than scripts
 vendored here:
